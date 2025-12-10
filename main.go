@@ -1,12 +1,14 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 )
 
 func receiveHandler(w http.ResponseWriter, r *http.Request) {
@@ -24,38 +26,94 @@ func receiveHandler(w http.ResponseWriter, r *http.Request) {
 	io.Copy(dst, r.Body)
 
 	w.Write([]byte("file saved"))
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		srv.Shutdown(ctx)
+	}()
+}
+
+var srv *http.Server
+
+type ProgressReader struct {
+	io.Reader
+	total     int64
+	read      int64
+	unitShown int64
+}
+
+func (p *ProgressReader) Read(buf []byte) (int, error) {
+	n, err := p.Reader.Read(buf)
+
+	p.read += int64(n)
+	currentUnits := p.read / (1024 * 1024 * 20)
+	delta := currentUnits - p.unitShown
+
+	if delta > 0 {
+		fmt.Print(strings.Repeat("X", int(delta)))
+		p.unitShown = currentUnits
+	}
+
+	return n, err
 }
 
 func recv() {
-	http.HandleFunc("/receive", receiveHandler)
+	srv = &http.Server{
+		Addr:    ":8080",
+		Handler: http.HandlerFunc(receiveHandler),
+	}
 
 	fmt.Println("ready to receive on :8080")
-	http.ListenAndServe(":8080", nil)
+	err := srv.ListenAndServe()
+	if err != nil && err != http.ErrServerClosed {
+		fmt.Println("server error:", err)
+	}
 }
 
 func send() {
 	client := &http.Client{}
-	rawData, _ := os.ReadFile(os.Args[2])
-	n := fmt.Sprintf("%d", len([]byte(rawData)))
-
 	serverURL := "http://localhost:8080/receive"
-	req, err := http.NewRequest(http.MethodPost, serverURL, bytes.NewBuffer(rawData))
+
+	f, err := os.Open(os.Args[2])
+	if err != nil {
+		fmt.Println("failed to open file:", err)
+		return
+	}
+	defer f.Close()
+
+	// get filename and size
+	info, _ := f.Stat()
+	name := filepath.Base(os.Args[2])
+	n := fmt.Sprintf("%d", info.Size())
+
+	pr := &ProgressReader{Reader: f, total: info.Size()}
+
+	req, err := http.NewRequest(http.MethodPost, serverURL, pr)
+
 	if err != nil {
 		fmt.Println("failed to create request:", err)
 		return
 	}
-	name := filepath.Base(os.Args[2])
 
+	// set metadata
 	req.Header.Set("X-Filename", name)
 	req.Header.Set("X-Size", n)
+	req.ContentLength = info.Size()
 
 	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Println("failed to send request")
+		return
 	}
+	defer resp.Body.Close()
+	fmt.Println()
+
 	respBody, err := io.ReadAll(resp.Body)
 
-	fmt.Printf("%s", respBody)
+	fmt.Printf("%s\n", respBody)
 }
 
 func main() {
