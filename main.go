@@ -1,129 +1,120 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
-	"time"
 )
 
-func receiveHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Incorrect method used", http.StatusMethodNotAllowed)
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Println("Usage: flux [send <ip:port> <file> | recv]")
 		return
 	}
-	home, _ := os.UserHomeDir()
-	path := filepath.Join(home, "flux", r.Header.Get("X-Filename"))
 
-	os.MkdirAll(filepath.Join(home, "flux"), 0755)
-
-	dst, _ := os.Create(path)
-	defer dst.Close()
-	io.Copy(dst, r.Body)
-
-	w.Write([]byte("file saved"))
-
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-
-		srv.Shutdown(ctx)
-	}()
-}
-
-var srv *http.Server
-
-type ProgressReader struct {
-	io.Reader
-	total     int64
-	read      int64
-	unitShown int64
-}
-
-func (p *ProgressReader) Read(buf []byte) (int, error) {
-	n, err := p.Reader.Read(buf)
-
-	p.read += int64(n)
-	currentUnits := p.read / (1024 * 1024 * 20)
-	delta := currentUnits - p.unitShown
-
-	if delta > 0 {
-		fmt.Print(strings.Repeat("X", int(delta)))
-		p.unitShown = currentUnits
+	switch os.Args[1] {
+	case "recv":
+		recv()
+	case "send":
+		if len(os.Args) < 4 {
+			fmt.Println("Usage: flux send <ip:port> <filepath>")
+			return
+		}
+		send(os.Args[2], os.Args[3])
 	}
-
-	return n, err
 }
 
 func recv() {
-	srv = &http.Server{
-		Addr:    ":8080",
-		Handler: http.HandlerFunc(receiveHandler),
-	}
+	printLocalIPs()
 
-	fmt.Println("ready to receive on :8080")
-	err := srv.ListenAndServe()
-	if err != nil && err != http.ErrServerClosed {
-		fmt.Println("server error:", err)
+	http.HandleFunc("/receive", recvHandler)
+
+	fmt.Println("Receiver listening on :8080/receive")
+	if err := http.ListenAndServe(":8080", nil); err != nil {
+		fmt.Println("Server failed:", err)
 	}
 }
 
-func send() {
-	client := &http.Client{}
-	serverURL := "http://localhost:8080/receive"
+func recvHandler(w http.ResponseWriter, r *http.Request) {
+	filename := r.Header.Get("X-Filename")
+	if filename == "" {
+		http.Error(w, "Missing filename", http.StatusBadRequest)
+		return
+	}
 
-	f, err := os.Open(os.Args[2])
+	path, err := getReceivePath(filename)
 	if err != nil {
-		fmt.Println("failed to open file:", err)
+		http.Error(w, "Path error", 500)
+		return
+	}
+
+	f, err := os.Create(path)
+	if err != nil {
+		http.Error(w, "File create error", 500)
 		return
 	}
 	defer f.Close()
 
-	// get filename and size
-	info, _ := f.Stat()
-	name := filepath.Base(os.Args[2])
-	n := fmt.Sprintf("%d", info.Size())
-
-	pr := &ProgressReader{Reader: f, total: info.Size()}
-
-	req, err := http.NewRequest(http.MethodPost, serverURL, pr)
-
+	n, err := io.Copy(f, r.Body)
 	if err != nil {
-		fmt.Println("failed to create request:", err)
+		fmt.Println("Transfer interrupted:", err)
+	}
+
+	fmt.Printf("Received %d bytes → saved to %s\n", n, path)
+	w.Write([]byte("received"))
+}
+
+func getReceivePath(filename string) (string, error) {
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, "flux")
+	os.MkdirAll(dir, 0755)
+	return filepath.Join(dir, filename), nil
+}
+
+func printLocalIPs() {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
 		return
 	}
 
-	// set metadata
-	req.Header.Set("X-Filename", name)
-	req.Header.Set("X-Size", n)
-	req.ContentLength = info.Size()
+	fmt.Println("Receiver available at:")
+	for _, address := range addrs {
+		if ipnet, ok := address.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+			if ipnet.IP.To4() != nil {
+				fmt.Printf("  http://%s:8080/receive\n", ipnet.IP.String())
+			}
+		}
+	}
+}
 
-	resp, err := client.Do(req)
+func send(addr string, path string) {
+	f, err := os.Open(path)
 	if err != nil {
-		fmt.Println("failed to send request")
+		fmt.Println("File error:", err)
+		return
+	}
+	defer f.Close()
+
+	info, _ := f.Stat()
+
+	url := "http://" + addr + "/receive"
+	fmt.Println("Sending to", url)
+
+	req, _ := http.NewRequest("POST", url, f)
+	req.Header.Set("X-Filename", filepath.Base(path))
+	req.ContentLength = info.Size()
+	req.Header.Set("Content-Type", "application/octet-stream")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		fmt.Println("Send failed:", err)
 		return
 	}
 	defer resp.Body.Close()
-	fmt.Println()
 
-	respBody, err := io.ReadAll(resp.Body)
-
-	fmt.Printf("%s\n", respBody)
-}
-
-func main() {
-	cmd := os.Args[1]
-
-	switch cmd {
-	case "recv":
-		recv()
-	case "send":
-		send()
-	}
-
+	body, _ := io.ReadAll(resp.Body)
+	fmt.Println("Server says:", string(body))
 }
