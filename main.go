@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
+)
+
+var (
+	srv *http.Server
 )
 
 func main() {
@@ -29,11 +35,13 @@ func main() {
 
 func recv() {
 	printLocalIPs()
+	srv = &http.Server{
+		Addr:    ":8080",
+		Handler: http.HandlerFunc(recvHandler),
+	}
 
-	http.HandleFunc("/receive", recvHandler)
-
-	fmt.Println("Receiver listening on :8080/receive")
-	if err := http.ListenAndServe(":8080", nil); err != nil {
+	// fmt.Println("Receiver listening on :8080/receive")
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fmt.Println("Server failed:", err)
 	}
 }
@@ -65,6 +73,11 @@ func recvHandler(w http.ResponseWriter, r *http.Request) {
 
 	fmt.Printf("Received %d bytes → saved to %s\n", n, path)
 	w.Write([]byte("received"))
+
+	go func() {
+		time.Sleep(time.Second * 2)
+		srv.Shutdown(context.Background())
+	}()
 }
 
 func getReceivePath(filename string) (string, error) {
