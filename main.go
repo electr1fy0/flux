@@ -23,7 +23,9 @@ const (
 
 var (
 	validCodes = map[string]bool{
-		"123456": true,
+		"123": true,
+		"456": true,
+		"789": true,
 	}
 	codeMu sync.Mutex
 )
