@@ -1,133 +1,156 @@
 package main
 
 import (
-	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+)
+
+const (
+	uploadDir      = "./uploads"
+	maxUploadSize  = 50 << 20
+	requestTimeout = 30 * time.Second
 )
 
 var (
-	srv *http.Server
+	validCodes = map[string]bool{
+		"123456": true,
+	}
+	codeMu sync.Mutex
 )
 
-func main() {
-	if len(os.Args) < 2 {
-		fmt.Println("Usage: flux [send <ip:port> <file> | recv]")
-		return
+func consumeCode(code string) error {
+	codeMu.Lock()
+	defer codeMu.Unlock()
+
+	if !validCodes[code] {
+		return errors.New("invalid or used code")
 	}
 
-	switch os.Args[1] {
-	case "recv":
-		recv()
-	case "send":
-		if len(os.Args) < 4 {
-			fmt.Println("Usage: flux send <ip:port> <filepath>")
+	delete(validCodes, code)
+	return nil
+}
+
+func OneTimeCodeAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		code := r.Header.Get("X-Upload-Code")
+		if code == "" {
+			http.Error(w, "missing upload code", http.StatusUnauthorized)
 			return
 		}
-		send(os.Args[2], os.Args[3])
-	}
-}
 
-func recv() {
-	printLocalIPs()
-	srv = &http.Server{
-		Addr:    ":8080",
-		Handler: http.HandlerFunc(recvHandler),
-	}
-
-	// fmt.Println("Receiver listening on :8080/receive")
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		fmt.Println("Server failed:", err)
-	}
-}
-
-func recvHandler(w http.ResponseWriter, r *http.Request) {
-	filename := r.Header.Get("X-Filename")
-	if filename == "" {
-		http.Error(w, "Missing filename", http.StatusBadRequest)
-		return
-	}
-
-	path, err := getReceivePath(filename)
-	if err != nil {
-		http.Error(w, "Path error", 500)
-		return
-	}
-
-	f, err := os.Create(path)
-	if err != nil {
-		http.Error(w, "File create error", 500)
-		return
-	}
-	defer f.Close()
-
-	n, err := io.Copy(f, r.Body)
-	if err != nil {
-		fmt.Println("Transfer interrupted:", err)
-	}
-
-	fmt.Printf("Received %d bytes → saved to %s\n", n, path)
-	w.Write([]byte("received"))
-
-	go func() {
-		time.Sleep(time.Second * 2)
-		srv.Shutdown(context.Background())
-	}()
-}
-
-func getReceivePath(filename string) (string, error) {
-	home, _ := os.UserHomeDir()
-	dir := filepath.Join(home, "flux")
-	os.MkdirAll(dir, 0755)
-	return filepath.Join(dir, filename), nil
-}
-
-func printLocalIPs() {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return
-	}
-
-	fmt.Println("Receiver available at:")
-	for _, address := range addrs {
-		if ipnet, ok := address.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
-			if ipnet.IP.To4() != nil {
-				fmt.Printf("  http://%s:8080/receive\n", ipnet.IP.String())
-			}
+		if err := consumeCode(code); err != nil {
+			http.Error(w, "invalid upload code", http.StatusUnauthorized)
+			return
 		}
-	}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
-func send(addr string, path string) {
+// POST /upload
+func uploadHandler(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
+
+	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
+		http.Error(w, "file too large", http.StatusUnauthorized)
+		return
+	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "missing file field", http.StatusBadRequest)
+		return
+	}
+
+	destPath := filepath.Join(uploadDir, filepath.Base(header.Filename))
+	dest, err := os.Create(destPath)
+	if err != nil {
+		http.Error(w, "failed to save file", http.StatusInternalServerError)
+		return
+	}
+	defer dest.Close()
+
+	if _, err = io.Copy(dest, file); err != nil {
+		http.Error(w, "upload failed", http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(map[string]string{
+		"body": "file successfully uploaded",
+	})
+}
+
+// GET /files/{filename}
+func downloadHandler(w http.ResponseWriter, r *http.Request) {
+	filename := chi.URLParam(r, "filename")
+	if filename == "" {
+		http.Error(w, "missing filename", http.StatusBadRequest)
+		return
+	}
+
+	path := filepath.Join(uploadDir, filepath.Base(filename))
+
 	f, err := os.Open(path)
 	if err != nil {
-		fmt.Println("File error:", err)
+		http.Error(w, "file not found", http.StatusNotFound)
 		return
 	}
 	defer f.Close()
 
-	info, _ := f.Stat()
+	w.Header().Set("Content-Disposition", "attachment; filename="+filename)
+	w.Header().Set("Content-Type", "application/octet-stream")
 
-	url := "http://" + addr + "/receive"
-	fmt.Println("Sending to", url)
+	io.Copy(w, f)
+}
 
-	req, _ := http.NewRequest("POST", url, f)
-	req.Header.Set("X-Filename", filepath.Base(path))
-	req.ContentLength = info.Size()
-	req.Header.Set("Content-Type", "application/octet-stream")
+func LogWithRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := middleware.GetReqID(r.Context())
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		fmt.Printf("req=%s method=%s path=%s duration=%s\n", reqID, r.Method, r.URL.Path, time.Since(start).String())
+	})
+}
 
-	resp, err := http.DefaultClient.Do(req)
+func listFilesHandler(w http.ResponseWriter, r *http.Request) {
+	entries, err := os.ReadDir(uploadDir)
 	if err != nil {
-		fmt.Println("Send failed:", err)
-		return
+		http.Error(w, "cannot read files", http.StatusInternalServerError)
 	}
-	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
-	fmt.Println("Server says:", string(body))
+	for _, e := range entries {
+		fmt.Fprintln(w, e.Name())
+	}
+}
+
+func main() {
+	os.MkdirAll(uploadDir, 0755)
+
+	r := chi.NewRouter()
+
+	r.Use(OneTimeCodeAuth)
+	r.Use(middleware.RequestID)
+	r.Use(middleware.Timeout(requestTimeout))
+	r.Use(LogWithRequestID)
+
+	r.Post("/upload", uploadHandler)
+	r.Get("/files", listFilesHandler)
+	r.Get("/files/{filename}", downloadHandler)
+
+	fmt.Println("listening on :8080")
+	if err := http.ListenAndServe(":8080", r); err != nil {
+		fmt.Println("error starting server:", err)
+	}
+
 }
